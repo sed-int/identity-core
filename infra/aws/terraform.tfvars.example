@@ -1,0 +1,13 @@
+region            = "ap-northeast-2"
+project           = "identity-core"
+# Match the actual OIDC subject; new repositories use owner@ID/repo@ID.
+github_repository = "sed-int/identity-core"
+release_branch    = "main"
+api_domain        = "api.example.com"
+hosted_zone_id    = "Z_REPLACE_WITH_YOUR_PUBLIC_ZONE"
+
+# Portfolio cost defaults. Enable HA deliberately for a failover exercise.
+db_multi_az         = false
+cache_replicas      = 0
+deletion_protection = true
+retain_data_on_destroy = true

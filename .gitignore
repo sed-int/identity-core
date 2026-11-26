@@ -19,3 +19,16 @@ web/dist/
 .idea/
 .vscode/
 .DS_Store
+
+# Terraform state and local inputs can contain credentials.
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+crash.log
+__pycache__/
+deployment-result.json
+deployment-manifest.json

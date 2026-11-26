@@ -1,0 +1,16 @@
+.git
+.aws
+.codex
+.agents
+.terraform
+**/.terraform
+**/*.tfstate*
+**/*.tfvars*
+**/*.tfplan
+**/*.pem
+**/*.key
+**/.env*
+**/node_modules
+web/dist
+artifacts
+infra

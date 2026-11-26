@@ -27,6 +27,9 @@ services:
       retries: 12
 
   identity:
+    # Preserve access to existing root-owned local development PEM volumes.
+    # AWS uses the image's non-root default and an injected signing secret.
+    user: "0:0"
     build:
       context: .
       dockerfile: services/identity/Dockerfile

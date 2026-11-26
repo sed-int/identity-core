@@ -1,0 +1,103 @@
+name: Deploy
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', 'plan/**', '**.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: aws-demo
+  cancel-in-progress: false
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+  images:
+    needs: checks
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build containers without AWS credentials
+        run: |
+          set -euo pipefail
+          images=()
+          for service in identity board migrate; do
+            dockerfile="services/$service/Dockerfile"
+            if [ "$service" = migrate ]; then dockerfile=docker/migrate/Dockerfile; fi
+            image="identity-build-$service:$GITHUB_SHA"
+            docker build --platform linux/amd64 -f "$dockerfile" -t "$image" .
+            images+=("$image")
+          done
+          docker save "${images[@]}" | gzip > images.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ github.sha }}
+          path: images.tar.gz
+          retention-days: 1
+  deploy:
+    needs: images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images-${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-${{ github.sha }}
+          path: web/dist
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Read deployment identifiers
+        env:
+          DEPLOYMENT_PARAMETER: ${{ vars.DEPLOYMENT_PARAMETER }}
+        run: |
+          aws ssm get-parameter --name "$DEPLOYMENT_PARAMETER" --query Parameter.Value --output text > deployment-manifest.json
+      - name: Publish immutable images
+        run: |
+          set -euo pipefail
+          registry=$(jq -r '.repositories.identity | split("/")[0]' deployment-manifest.json)
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          gunzip -c images.tar.gz | docker load
+          for service in identity board migrate; do
+            repository=$(jq -r --arg service "$service" '.repositories[$service]' deployment-manifest.json)
+            if aws ecr describe-images --repository-name "${repository#*/}" --image-ids "imageTag=$GITHUB_SHA" >/dev/null 2>&1; then
+              continue
+            fi
+            docker tag "identity-build-$service:$GITHUB_SHA" "$repository:$GITHUB_SHA"
+            docker push "$repository:$GITHUB_SHA"
+          done
+      - name: Migrate database and release services
+        run: python3 scripts/aws_deploy.py --manifest deployment-manifest.json --tag "$GITHUB_SHA"
+      - name: Publish frontend
+        run: |
+          set -euo pipefail
+          bucket=$(jq -r .frontend_bucket deployment-manifest.json)
+          distribution=$(jq -r .distribution_id deployment-manifest.json)
+          aws s3 sync web/dist/ "s3://$bucket/releases/$GITHUB_SHA/"
+          aws s3 sync web/dist/ "s3://$bucket/" --exclude index.html --cache-control 'public,max-age=31536000,immutable'
+          aws s3 cp web/dist/index.html "s3://$bucket/index.html" --cache-control 'no-cache,no-store,must-revalidate' --content-type text/html
+          invalidation=$(aws cloudfront create-invalidation --distribution-id "$distribution" --paths '/' '/index.html' --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$distribution" --id "$invalidation"
+      - name: Smoke test public routing
+        run: |
+          set -euo pipefail
+          base=$(jq -r .frontend_url deployment-manifest.json)
+          curl --fail --silent --show-error --retry 5 "$base/" > /dev/null
+          curl --fail --silent --show-error --retry 5 "$base/.well-known/openid-configuration" | jq -e '.issuer and .jwks_uri' > /dev/null
+          curl --fail --silent --show-error --retry 5 "$base/oauth2/v1/jwks" | jq -e '.keys | length > 0' > /dev/null
+          curl --fail --silent --show-error --retry 5 "$base/board/v1/posts" > /dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-${{ github.sha }}
+          path: deployment-result.json
+          if-no-files-found: ignore
+          retention-days: 14

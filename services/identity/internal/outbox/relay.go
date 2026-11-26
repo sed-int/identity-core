@@ -1,6 +1,6 @@
-// Package outbox relays transactional outbox rows to Redis Streams (PRD §4.2).
+// Package outbox relays transactional outbox rows through Watermill (PRD §4.2).
 //
-// Publish-then-mark: a crash between XADD and the published_at update means
+// Publish-then-mark: a crash between publish and the published_at update means
 // the row is re-published on restart — delivery is at-least-once and
 // consumers must be idempotent.
 package outbox
@@ -8,31 +8,32 @@ package outbox
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/rs/zerolog"
 )
 
 const (
-	Stream       = "events:user"
 	pollInterval = time.Second
 	batchSize    = 100
 )
 
 type Relay struct {
-	db  *sql.DB
-	rdb *redis.Client
-	log zerolog.Logger
+	db        *sql.DB
+	publisher message.Publisher
+	topic     string
+	log       zerolog.Logger
 }
 
-func NewRelay(db *sql.DB, rdb *redis.Client, log zerolog.Logger) *Relay {
-	return &Relay{db: db, rdb: rdb, log: log.With().Str("component", "outbox-relay").Logger()}
+func NewRelay(db *sql.DB, publisher message.Publisher, topic string, log zerolog.Logger) *Relay {
+	return &Relay{db: db, publisher: publisher, topic: topic, log: log.With().Str("component", "outbox-relay").Logger()}
 }
 
 // Run polls until ctx is cancelled.
 func (r *Relay) Run(ctx context.Context) {
-	r.log.Info().Str("stream", Stream).Msg("outbox relay started")
+	r.log.Info().Str("topic", r.topic).Msg("outbox relay started")
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -79,16 +80,14 @@ func (r *Relay) publishBatch(ctx context.Context) error {
 	}
 
 	for _, o := range batch {
-		if err := r.rdb.XAdd(ctx, &redis.XAddArgs{
-			Stream: Stream,
-			Values: map[string]any{
-				"outbox_id":      o.id,
-				"aggregate_type": o.aggregateType,
-				"aggregate_id":   o.aggregateID,
-				"event_type":     o.eventType,
-				"payload":        string(o.payload),
-			},
-		}).Err(); err != nil {
+		id := strconv.FormatInt(o.id, 10)
+		msg := message.NewMessage("identity-outbox-"+id, o.payload)
+		msg.SetContext(ctx)
+		msg.Metadata.Set("outbox_id", id)
+		msg.Metadata.Set("aggregate_type", o.aggregateType)
+		msg.Metadata.Set("aggregate_id", o.aggregateID)
+		msg.Metadata.Set("event_type", o.eventType)
+		if err := r.publisher.Publish(r.topic, msg); err != nil {
 			return err
 		}
 		if _, err := r.db.ExecContext(ctx,

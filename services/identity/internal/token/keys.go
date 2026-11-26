@@ -15,6 +15,41 @@ import (
 	"path/filepath"
 )
 
+// LoadSigningKey prefers an injected PEM. Non-development tasks never generate
+// a replacement key when their ephemeral filesystem is empty.
+func LoadSigningKey(path, injectedPEM string, allowGenerate bool) (*rsa.PrivateKey, error) {
+	if injectedPEM != "" {
+		return parseSigningKey([]byte(injectedPEM))
+	}
+	if allowGenerate {
+		return LoadOrGenerateKey(path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("a persistent signing key is required: %w", err)
+	}
+	return parseSigningKey(data)
+}
+
+func parseSigningKey(data []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("signing key is not PEM")
+	}
+	if block.Type == "PRIVATE KEY" {
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		rsaKey, ok := key.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("signing key must be RSA")
+		}
+		return rsaKey, nil
+	}
+	return x509.ParsePKCS1PrivateKey(block.Bytes)
+}
+
 // LoadOrGenerateKey reads an RSA private key from path, generating one there
 // on first run. PoC convenience only — the enterprise target is KMS (PRD §7);
 // *.pem is gitignored.

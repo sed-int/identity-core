@@ -1,0 +1,47 @@
+name: Infrastructure
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Run plan first and review it before selecting apply
+        type: choice
+        options: [plan, apply]
+        default: plan
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: aws-demo
+  cancel-in-progress: false
+jobs:
+  infrastructure:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: infrastructure
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_INFRA_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Write non-secret infrastructure inputs
+        env:
+          TF_INPUTS: ${{ vars.TF_VARS_JSON }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          values = json.loads(os.environ['TF_INPUTS'])
+          pathlib.Path('infra/aws/automation.auto.tfvars.json').write_text(json.dumps(values))
+          PY
+      - name: Initialize remote state
+        env:
+          TF_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: terraform -chdir=infra/aws init -lockfile=readonly -backend-config="bucket=$TF_BUCKET" -backend-config="region=$AWS_REGION"
+      - run: terraform -chdir=infra/aws validate
+      - run: terraform -chdir=infra/aws plan -input=false -lock-timeout=5m -out=release.tfplan
+      - if: inputs.operation == 'apply'
+        run: terraform -chdir=infra/aws apply -input=false release.tfplan
+      # Plans can contain secrets. Never upload them as Actions artifacts.

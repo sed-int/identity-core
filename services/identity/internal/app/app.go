@@ -11,12 +11,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
 
 	_ "github.com/go-sql-driver/mysql"
 
+	"identity-service/pkg/eventbus"
+	"identity-service/pkg/redisconn"
 	"identity-service/services/identity/internal/config"
 	deliverygrpc "identity-service/services/identity/internal/delivery/grpc"
 	deliveryhttp "identity-service/services/identity/internal/delivery/http"
@@ -34,21 +37,45 @@ type App struct {
 	log        zerolog.Logger
 	db         *sql.DB
 	rdb        *redis.Client
+	publisher  message.Publisher
 	relay      *outbox.Relay
 	grpcServer *grpc.Server
 	httpServer *http.Server
 }
 
 func New(ctx context.Context, cfg config.Config, log zerolog.Logger) (*App, error) {
+	if err := cfg.Events.Validate(); err != nil {
+		return nil, err
+	}
 	db, err := openMySQL(ctx, cfg.MySQLDSN)
 	if err != nil {
 		return nil, err
 	}
-	rdb, err := openRedis(ctx, cfg.RedisAddr)
+	ready := false
+	defer func() {
+		if !ready {
+			db.Close()
+		}
+	}()
+	rdb, err := openRedis(ctx, cfg.RedisAddr, cfg.RedisURL)
 	if err != nil {
 		return nil, err
 	}
-	key, err := token.LoadOrGenerateKey(cfg.SigningKeyPath)
+	defer func() {
+		if !ready {
+			rdb.Close()
+		}
+	}()
+	publisher, err := eventbus.NewPublisher(ctx, cfg.Events, log)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !ready {
+			publisher.Close()
+		}
+	}()
+	key, err := token.LoadSigningKey(cfg.SigningKeyPath, cfg.SigningKeyPEM, cfg.DevMode)
 	if err != nil {
 		return nil, err
 	}
@@ -68,12 +95,14 @@ func New(ctx context.Context, cfg config.Config, log zerolog.Logger) (*App, erro
 		return nil, err
 	}
 
+	ready = true
 	return &App{
 		cfg:        cfg,
 		log:        log,
 		db:         db,
 		rdb:        rdb,
-		relay:      outbox.NewRelay(db, rdb, log),
+		publisher:  publisher,
+		relay:      outbox.NewRelay(db, publisher, cfg.Events.Topic, log),
 		grpcServer: deliverygrpc.NewServer(log, auth),
 		httpServer: &http.Server{Addr: cfg.HTTPAddr, Handler: httpHandler},
 	}, nil
@@ -81,15 +110,17 @@ func New(ctx context.Context, cfg config.Config, log zerolog.Logger) (*App, erro
 
 // Run serves gRPC and HTTP until ctx is cancelled or a server fails,
 // then shuts down gracefully.
-func (a *App) Run(ctx context.Context) error {
+func (a *App) Run(ctx context.Context) (err error) {
+	defer func() { err = errors.Join(err, a.publisher.Close(), a.rdb.Close(), a.db.Close()) }()
 	lis, err := net.Listen("tcp", a.cfg.GRPCAddr)
 	if err != nil {
 		return err
 	}
 
 	relayCtx, stopRelay := context.WithCancel(context.Background())
-	defer stopRelay()
-	go a.relay.Run(relayCtx)
+	relayDone := make(chan struct{})
+	go func() { defer close(relayDone); a.relay.Run(relayCtx) }()
+	defer func() { stopRelay(); <-relayDone }()
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -112,10 +143,21 @@ func (a *App) Run(ctx context.Context) error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = a.httpServer.Shutdown(shutdownCtx)
-	a.grpcServer.GracefulStop()
-	a.rdb.Close()
-	a.db.Close()
+	stopRelay()
+	shutdownErr := a.httpServer.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		shutdownErr = errors.Join(shutdownErr, a.httpServer.Close())
+	}
+	grpcDone := make(chan struct{})
+	go func() { a.grpcServer.GracefulStop(); close(grpcDone) }()
+	select {
+	case <-grpcDone:
+	case <-shutdownCtx.Done():
+		a.grpcServer.Stop()
+		<-grpcDone
+		shutdownErr = errors.Join(shutdownErr, shutdownCtx.Err())
+	}
+	err = errors.Join(err, shutdownErr)
 	return err
 }
 
@@ -131,8 +173,12 @@ func openMySQL(ctx context.Context, dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-func openRedis(ctx context.Context, addr string) (*redis.Client, error) {
-	rdb := redis.NewClient(&redis.Options{Addr: addr})
+func openRedis(ctx context.Context, addr, rawURL string) (*redis.Client, error) {
+	opts, err := redisconn.Options(addr, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	rdb := redis.NewClient(opts)
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		rdb.Close()
 		return nil, err

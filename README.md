@@ -6,6 +6,9 @@
 
 > 상세 스펙은 [`prd.md`](./prd.md), 단계별 진행 기록은 [`plan/`](./plan/) 디렉토리를 참고하세요.
 
+> AWS 배포: [Terraform · GitHub Actions 운영 가이드](./docs/aws-deployment.md) —
+> ECS Fargate, RDS, ElastiCache, SQS/Watermill, 비용 비교 및 배포 검증 절차.
+
 ## 핵심 데모 포인트
 
 | # | 주제                             | 구현                                                                                     |
